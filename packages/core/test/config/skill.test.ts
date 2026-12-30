@@ -1,7 +1,7 @@
 import fs from "fs/promises"
 import path from "path"
 import { describe, expect, test } from "bun:test"
-import { Deferred, Effect, Fiber, Layer, PubSub, Schema, Stream } from "effect"
+import { Deferred, Effect, Fiber, Layer, Logger, PubSub, Schema, Stream } from "effect"
 import { Config } from "@opencode/core/config"
 import { Directory, Document, type Entry, Event, Info } from "@opencode/schema/config"
 import { ConfigSkillPlugin } from "@opencode/core/config/plugin/skill"
@@ -174,6 +174,59 @@ metadata:
 })
 
 describe("ConfigSkillPlugin.Plugin", () => {
+  it.live("warns when a skill file is skipped", () => {
+    const warnings: Array<Record<string, unknown>> = []
+    const logger = Logger.make(({ logLevel, message }) => {
+      if (logLevel !== "Warn" || !Array.isArray(message) || message[0] !== "skill file skipped") return
+      warnings.push(message[1] as Record<string, unknown>)
+    })
+    return Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
+      Effect.flatMap((tmp) =>
+        Effect.gen(function* () {
+          const native = path.join(tmp.path, "skills")
+          const claude = path.join(tmp.path, ".claude")
+          yield* Effect.promise(async () => {
+            await fs.mkdir(path.join(native, "good"), { recursive: true })
+            await fs.mkdir(path.join(native, "broken"), { recursive: true })
+            await fs.mkdir(path.join(claude, "skills", "badshape"), { recursive: true })
+            await write(native, "good", "Available")
+            await fs.writeFile(
+              path.join(native, "broken", "SKILL.md"),
+              '---\nname: broken\ndescription: "unterminated\n---\n# broken',
+            )
+            await fs.writeFile(
+              path.join(claude, "skills", "badshape", "SKILL.md"),
+              "---\nname: badshape\ndescription: [not, a, string]\n---\n# badshape",
+            )
+          })
+
+          const skill = yield* startEntries(
+            [new Document({ type: "document", info: decode({ skills: [native] }) })],
+            tmp.path,
+            tmp.path,
+            emptyDiscovery,
+            { claude: [AbsolutePath.make(claude)], agents: [] },
+          )
+
+          expect((yield* skill.list()).map((item) => item.id)).toEqual([Skill.ID.make("good")])
+          expect(
+            warnings
+              .map((warning) => ({
+                file: path.basename(path.dirname(String(warning.filepath))),
+                reason: warning.reason,
+                issue: typeof warning.issue,
+              }))
+              .toSorted((a, b) => a.file.localeCompare(b.file)),
+          ).toEqual([
+            { file: "badshape", reason: "frontmatter", issue: "string" },
+            { file: "broken", reason: "markdown", issue: "undefined" },
+          ])
+        }),
+      ),
+      Effect.provide(Logger.layer([logger])),
+    )
+  })
+
   it.live("maps config entry types to skill directories", () =>
     Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
       Effect.flatMap((tmp) =>
